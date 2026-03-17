@@ -5,17 +5,49 @@
 This repository contains the code for a Bayesian causal inference framework that estimates
 subgroup-specific treatment effects on time-to-event outcomes. The method combines:
 
-- A **Bayesian log-normal accelerated failure time (AFT) model** fitted via Stan (RStan) to
-  estimate posterior distributions of survival parameters
+- A **Bayesian AFT (accelerated failure time) model** fitted via Stan (RStan) to
+  estimate posterior distributions of survival parameters under either a Weibull
+  (simulation) or log-normal (application) event time distribution
 - A **Hierarchical Bayesian Bootstrap (HBB)** weighting scheme for causal g-computation,
   targeting subgroup-specific marginal risks while borrowing strength across subgroups
 - **Multiple imputation** (MICE, m = 50) to handle missing baseline covariate values
-- A **SLURM parallel computing** pipeline to run all 50 imputations simultaneously on a
-  high-performance cluster
+  in the applied analysis
+- A **SLURM parallel computing** pipeline to run imputations and simulations simultaneously
+  on a high-performance cluster
 
 The motivating application is a cohort study of paediatric Primary Sclerosing Cholangitis
 (PSC) patients, examining the causal effect of ursodeoxycholic acid (Urso) on disease
-progression across four age-at-diagnosis subgroups (0–5, 6–10, 11–15, >15 years).
+progression across four age-at-diagnosis subgroups (0-5, 6-10, 11-15, >15 years).
+
+---
+
+## Repository Structure
+
+```
+repo/
+|
+|-- README.md
+|
+|-- simulation/
+|   |-- sim_combined_noninformative.R     # Main simulation: EMP/BB/HBB/BART-NP
+|   |-- sim_combined_informative.R        # Sensitivity: informative censoring
+|   |-- submit_combined_noninformative.sh # SLURM array job (non-informative)
+|   +-- submit_combined_informative.sh    # SLURM array job (informative)
+|
+|-- application/
+|   |-- make_mi_datasets_m50.R            # Step 1: data cleaning + MICE
+|   |-- run_one_mi_analysis_m50.R         # Step 2: Stan + HBB per imputation
+|   |-- combine_mi_results_m50.R          # Step 3: pool draws + CSV outputs
+|   |-- plot_mi_results_m50.R             # Step 4: results plots
+|   +-- submit_psc_mi_m50.sh             # SLURM array job (50 imputations)
+|
+|-- sensitivity/
+|   |-- sensitivity_1.R                   # No GGT adjustment (complete case)
+|   +-- sensitivity_2.R                   # MI with same Stan model
+|
++-- data/
+    +-- .gitkeep                          # Data not tracked -- see Data section
+```
 
 ---
 
@@ -23,74 +55,202 @@ progression across four age-at-diagnosis subgroups (0–5, 6–10, 11–15, >15 
 
 ### Bayesian AFT Model
 
-For each imputed dataset, a log-normal AFT model is fitted with the following structure:
+A Weibull AFT model (simulation) or log-normal AFT model (application) is fitted with:
 
-- **Outcome**: Time to liver transplant or death (months), right-censored
-- **Treatment**: Ursodeoxycholic acid (Urso: Yes/No)
-- **Subgroups**: Age at PSC diagnosis (K = 4 groups), with hierarchical treatment effects
-- **Covariates**: IBD status (L1), large duct disease (L2), scaled log baseline GGT (L3),
-  liver type PSC vs PSC-AIH (L4)
-- **Hierarchical prior**: Treatment effects τ_k ~ Normal(μ_τ, σ_τ) across age subgroups
+- **Hierarchical treatment effects**: tau_k ~ Normal(mu_tau, sigma_tau) across K subgroups,
+  allowing partial pooling while permitting subgroup heterogeneity
+- **Subgroup random effects**: gamma_k ~ Normal(0, sigma_gamma) for baseline stratum differences
+- **Covariate adjustment**: centred continuous covariates to reduce posterior correlation
+- **Efficient likelihood**: events and censored observations pre-indexed in
+  `transformed data` for vectorised Stan computation
 
-The likelihood separates events and censored observations for computational efficiency,
-using `lognormal_lpdf` for events and `lognormal_lccdf` for censored times.
+Under **non-informative censoring**, the likelihood conditions on event times only.
+Under **informative (treatment-dependent) censoring**, a joint event + censoring
+likelihood is used, with censoring parameters estimated as nuisance quantities.
 
 ### Hierarchical Bayesian Bootstrap (HBB)
 
-To estimate subgroup-specific marginal risks under each treatment arm, we use a
-Hierarchical Bayesian Bootstrap weighting scheme. For each posterior draw and each
-subgroup v:
+For each posterior draw and each subgroup v, HBB:
 
-1. Draw Dirichlet weights centred on the full-sample empirical distribution, with
-   concentration α_v = N × M / n_v (where n_v is the subgroup sample size and M
-   controls the strength of within-subgroup borrowing)
-2. Upweight observations within the target subgroup
-3. Compute weighted average of individual counterfactual risks F(t | A=1) and F(t | A=0)
-4. Average across H = 100 HBB draws to stabilise the Monte Carlo estimate
+1. Draws Dirichlet weights centred on the full-sample empirical distribution with
+   concentration alpha_v = N x M / n_v, upweighting within-subgroup observations
+2. Computes weighted counterfactual risks F(t | A=1) and F(t | A=0) under each arm
+3. Averages over H = 50-100 HBB draws to stabilise Monte Carlo error
 
-Risk differences (RD = Risk under Urso − Risk under No Urso) are computed for each
-posterior draw, yielding a full posterior distribution of the causal estimand.
+This targets a subgroup-specific average treatment effect (SATE) marginalised over
+the within-subgroup covariate distribution, without requiring a separate propensity
+score model.
 
-### Multiple Imputation
+**Competing methods** compared in simulation:
 
-Baseline GGT (log-transformed) was missing for a subset of patients. Missing values were
-imputed using predictive mean matching (PMM) via the `mice` R package (m = 50,
-maxit = 20). The imputation model used age group, Urso, IBD status, large duct disease,
-liver type, follow-up time, and event indicator as predictors.
+| Method   | Description |
+|----------|-------------|
+| EMP      | Empirical (within-stratum only) weights, parametric Stan AFT |
+| BB       | Standard Bayesian bootstrap weights, parametric Stan AFT |
+| HBB      | Hierarchical Bayesian bootstrap weights, parametric Stan AFT |
+| BART-NP  | AFT-BART nonparametric (Henderson et al. 2020 / Hu et al. 2021), bootstrap CI |
 
-Posterior draws were pooled across all 50 imputed datasets, yielding a combined posterior
-that propagates both parameter uncertainty and imputation uncertainty.
+### Multiple Imputation (Application Only)
+
+Baseline GGT (log-transformed) was missing for a subset of PSC patients. Imputed using
+predictive mean matching (PMM) via `mice` (m = 50, maxit = 20). Posterior draws are
+pooled across all 50 imputed datasets, propagating both parameter and imputation
+uncertainty.
 
 ---
 
-## Repository Structure
+## Simulation Study
 
+### Design
+
+Two censoring settings x 2 covariate settings x 3 stratum probability scenarios = 12
+simulation scenarios, each run for 1,000 replications (100 SLURM jobs x 10 sims/job).
+
+**Censoring settings:**
+
+| Setting         | Description                                      | Stan likelihood        |
+|-----------------|--------------------------------------------------|------------------------|
+| Non-informative | C independent of treatment arm                   | Event-only             |
+| Informative     | C treatment-dependent (psi = -0.1 log-scale shift) | Joint event + censoring |
+
+**Covariate settings:**
+
+| Setting  | L3 distribution                                 |
+|----------|-------------------------------------------------|
+| Gaussian | L3 ~ Normal(mu_v, 1), stratum-specific means    |
+| Gamma    | L3 ~ Gamma(shape_v, 1), stratum-specific shapes |
+
+**Stratum probability scenarios:**
+
+| Scenario    | Stratum weights (1-4)    |
+|-------------|--------------------------|
+| Decreasing  | 0.40, 0.30, 0.20, 0.10   |
+| Equal       | 0.25, 0.25, 0.25, 0.25   |
+| Front-heavy | 0.40, 0.40, 0.10, 0.10   |
+
+**True treatment effects (log-scale):** tau = (0.35, 0.15, 0, -0.25) across strata 1-4.
+
+### Performance Metrics
+
+- **Bias**: mean(estimate - true ATE)
+- **RMSE**: root mean squared error
+- **Coverage**: proportion of 95% intervals covering the true ATE
+- **Mean width**: average credible/confidence interval width
+- **Relative MSE**: MSE relative to HBB (lower = better than HBB)
+- **Divergence rate**: proportion of Stan fits with any divergent transitions
+
+### Running the Simulation
+
+**Local test (single job, 10 sims):**
+
+```bash
+Rscript simulation/sim_combined_noninformative.R 1 10 ./results_noninformative
+Rscript simulation/sim_combined_informative.R    1 10 ./results_informative
 ```
-project/
-│
-├── make_mi_datasets_m50.R        # Step 1: data cleaning, MICE imputation, save datasets
-├── run_one_mi_analysis_m50.R     # Step 2: Stan model + HBB for one imputed dataset
-├── combine_mi_results_m50.R      # Step 3: pool draws, summarise, save CSV outputs
-├── plot_mi_results_m50.R         # Step 4: generate all results plots
-├── submit_psc_mi_m50.sh          # SLURM array job script (50 tasks in parallel)
-│
-├── sensitivity/
-│   ├── sensitivity_1.R           # Sensitivity 1: complete case, no GGT adjustment
-│   └── sensitivity_2.R           # Sensitivity 2: MI with same Stan model
-│
-├── data/
-│   └── psc_ggt_reduced_dataset_v2.xlsx   # Raw data (not tracked in git)
-│
-└── results/
-    └── mi_m50_objects/
-        ├── mi_datasets/              # 50 completed imputed datasets (.rds)
-        ├── mi_results/               # Per-imputation posterior draws (.rds)
-        ├── plots/                    # All output plots (PNG + PDF)
-        ├── pooled_summary_mi_m50.csv # Main results table
-        ├── pooled_table_mi_m50_wide.csv  # Manuscript-ready wide table
-        ├── mi_divergence_table_m50.csv   # MCMC diagnostics per imputation
-        └── mi_densityplot_log_ggt0.png   # MICE diagnostic plots
+
+**Cluster (100 jobs x 10 sims = 1000 total):**
+
+```bash
+sbatch simulation/submit_combined_noninformative.sh
+sbatch simulation/submit_combined_informative.sh
 ```
+
+**Combine results after all jobs finish:**
+
+```bash
+Rscript combine_results.R ./results_noninformative
+Rscript combine_results.R ./results_informative
+```
+
+### Simulation Settings
+
+| Parameter       | Non-informative   | Informative       |
+|-----------------|-------------------|-------------------|
+| N per dataset   | 300               | 300               |
+| Stan iterations | 1000 (500 warmup) | 2000 (1000 warmup)|
+| Stan chains     | 2                 | 2                 |
+| adapt_delta     | 0.99              | 0.99              |
+| HBB draws (H)   | 50                | 50                |
+| Borrowing (M)   | 30                | 30                |
+| BART ndpost     | 1000              | 1000              |
+| Bootstrap reps  | 1000              | 1000              |
+| Base seed       | 77777             | 54321             |
+
+---
+
+## Application: PSC Cohort Analysis
+
+### Running the Analysis
+
+**Step 1**: Upload data and scripts to cluster
+
+```bash
+cd application/
+scp psc_ggt_reduced_dataset_v2.xlsx \
+    make_mi_datasets_m50.R run_one_mi_analysis_m50.R \
+    combine_mi_results_m50.R plot_mi_results_m50.R \
+    submit_psc_mi_m50.sh \
+    shimen25@narval.computecanada.ca:/project/def-kuan/shimen25/psc_mi_m50/
+```
+
+**Step 2**: Run MICE and save imputed datasets
+
+```bash
+module --force purge && module load StdEnv/2023 r/4.3.1
+export R_LIBS_USER="$HOME/R/library"
+Rscript make_mi_datasets_m50.R
+```
+
+**Step 3**: Submit 50 parallel Stan jobs
+
+```bash
+sbatch submit_psc_mi_m50.sh
+```
+
+**Step 4**: Pool and summarise (with automatic dependency)
+
+```bash
+JOB=$(sbatch --parsable submit_psc_mi_m50.sh)
+sbatch --dependency=afterok:$JOB \
+  --wrap="cd /project/def-kuan/shimen25/psc_mi_m50 && Rscript combine_mi_results_m50.R" \
+  --job-name=psc_combine --time=01:00:00 --mem=8G --account=def-kuan \
+  --output=logs/combine_%j.out
+```
+
+**Step 5**: Generate plots and download
+
+```bash
+Rscript plot_mi_results_m50.R
+
+scp -r narval:/project/def-kuan/shimen25/psc_mi_m50/mi_m50_objects/*.csv ./results/
+scp -r narval:/project/def-kuan/shimen25/psc_mi_m50/mi_m50_objects/plots/ ./results/
+```
+
+### Application MCMC Settings
+
+| Parameter           | Value |
+|---------------------|-------|
+| Stan iterations     | 1500 (750 warmup) |
+| Stan chains         | 4     |
+| adapt_delta         | 0.99  |
+| max_treedepth       | 15    |
+| Posterior draws used| 1000  |
+| HBB draws (H)       | 100   |
+| Borrowing (M)       | 30    |
+| Imputations (m)     | 50    |
+
+### Output Files
+
+| File                              | Description |
+|-----------------------------------|-------------|
+| `pooled_summary_mi_m50.csv`       | Full posterior summary per subgroup / time / estimand |
+| `pooled_table_mi_m50_wide.csv`    | Manuscript-ready wide table |
+| `pooled_table_mi_m50.csv`         | Long format: mean (lo, hi) |
+| `mi_divergence_table_m50.csv`     | Divergent transitions per imputation |
+| `plots/risk_difference.png/.pdf`  | Risk difference + 95% CrI |
+| `plots/absolute_risk.png/.pdf`    | Absolute risk Urso vs No Urso |
+| `plots/rd_posterior_density.png/.pdf` | Posterior density of risk difference |
+| `plots/rd_over_time.png/.pdf`     | Risk difference trend across time |
 
 ---
 
@@ -100,16 +260,18 @@ project/
 
 ```r
 install.packages(c(
-  "dplyr", "tidyr", "mice", "readxl", "janitor",
-  "rstan", "ggplot2", "scales", "parallel"
+  "rstan", "dplyr", "tidyr", "mice",
+  "readxl", "janitor", "ggplot2", "scales", "parallel"
 ))
+
+# AFTrees (for BART-NP comparator in simulation only)
+devtools::install_github("nchenderson/AFTrees")
 ```
 
 RStan requires a working C++ toolchain. See the
-[RStan installation guide](https://github.com/stan-dev/rstan/wiki/RStan-Getting-Started)
-for platform-specific instructions.
+[RStan installation guide](https://github.com/stan-dev/rstan/wiki/RStan-Getting-Started).
 
-### Cluster environment (Narval, Compute Canada)
+### Cluster (Narval, Compute Canada)
 
 ```bash
 module load StdEnv/2023 r/4.3.1
@@ -118,162 +280,45 @@ export R_LIBS_USER="$HOME/R/library"
 
 ---
 
-## Usage
+## Data
 
-### Local (desktop) — single combined script
+The PSC patient dataset (`psc_ggt_reduced_dataset_v2.xlsx`) is not included in this
+repository due to patient confidentiality. Researchers wishing to access the data should
+contact the corresponding author.
 
-For testing with reduced settings (m = 5 imputations, 2 Stan chains):
-
-```bash
-cd "path/to/project"
-nohup Rscript psc_mi_local.R > run_$(date +%Y%m%d_%H%M%S).log 2>&1 &
-```
-
-Monitor progress:
-
-```bash
-tail -f run_*.log
-```
-
-### Cluster (Narval) — parallel pipeline
-
-**Step 1**: Upload data and scripts
-
-```bash
-cd "path/to/project"
-scp psc_ggt_reduced_dataset_v2.xlsx \
-    make_mi_datasets_m50.R \
-    run_one_mi_analysis_m50.R \
-    combine_mi_results_m50.R \
-    plot_mi_results_m50.R \
-    submit_psc_mi_m50.sh \
-    shimen25@narval.computecanada.ca:/project/def-kuan/shimen25/psc_mi_m50/
-```
-
-**Step 2**: Run MICE and save imputed datasets (once, on login node)
-
-```bash
-module --force purge
-module load StdEnv/2023 r/4.3.1
-export R_LIBS_USER="$HOME/R/library"
-cd /project/def-kuan/shimen25/psc_mi_m50
-Rscript make_mi_datasets_m50.R
-```
-
-**Step 3**: Submit parallel array job (50 imputations simultaneously)
-
-```bash
-sbatch submit_psc_mi_m50.sh
-```
-
-Monitor:
-
-```bash
-squeue -u shimen25
-```
-
-**Step 4**: Pool results (after all 50 tasks complete)
-
-```bash
-Rscript combine_mi_results_m50.R
-```
-
-Or submit automatically with dependency:
-
-```bash
-JOB=$(sbatch --parsable submit_psc_mi_m50.sh)
-sbatch --dependency=afterok:$JOB \
-  --wrap="
-    module --force purge; module load StdEnv/2023 r/4.3.1
-    export R_LIBS_USER=\$HOME/R/library
-    cd /project/def-kuan/shimen25/psc_mi_m50
-    Rscript combine_mi_results_m50.R
-  " \
-  --job-name=psc_combine --output=logs/combine_%j.out \
-  --time=01:00:00 --mem=8G --account=def-kuan
-```
-
-**Step 5**: Generate plots
-
-```bash
-Rscript plot_mi_results_m50.R
-```
-
-**Step 6**: Download results
-
-```bash
-scp -r shimen25@narval.computecanada.ca:/project/def-kuan/shimen25/psc_mi_m50/mi_m50_objects/*.csv \
-    path/to/local/results/
-scp -r shimen25@narval.computecanada.ca:/project/def-kuan/shimen25/psc_mi_m50/mi_m50_objects/plots/ \
-    path/to/local/results/
-```
-
----
-
-## Output Files
-
-| File | Description |
-|---|---|
-| `pooled_summary_mi_m50.csv` | Full posterior summary: mean, median, 95% CrI, SD per subgroup / time / estimand |
-| `pooled_table_mi_m50_wide.csv` | Manuscript-ready table: one column per estimand |
-| `pooled_table_mi_m50.csv` | Long format: formatted as `mean (lo, hi)` |
-| `mi_divergence_table_m50.csv` | Number of divergent transitions per imputation |
-| `plots/risk_difference.png` | Risk difference point estimates + 95% CrI |
-| `plots/absolute_risk.png` | Absolute risk under Urso vs No Urso |
-| `plots/rd_posterior_density.png` | Full posterior density of risk difference |
-| `plots/rd_over_time.png` | Risk difference trend across 12 / 24 / 36 months |
-| `plots/divergences.png` | MCMC diagnostic: divergences per imputation |
-| `mi_densityplot_log_ggt0.png` | MICE diagnostic: imputed vs observed density |
-| `mi_stripplot_log_ggt0.png` | MICE diagnostic: imputed values per dataset |
-
----
-
-## Estimands
-
-For each age subgroup v ∈ {0–5, 6–10, 11–15, >15} and each time point
-t ∈ {12, 24, 36} months, we report:
-
-- **Risk under Urso**: E[F(t | A=1)] — marginal event probability if all patients received Urso
-- **Risk under No Urso**: E[F(t | A=0)] — marginal event probability if no patients received Urso
-- **Risk Difference**: E[F(t | A=1)] − E[F(t | A=0)] — causal contrast
-
-All estimands are marginalised over the observed covariate distribution within each
-subgroup using HBB weights, targeting a subgroup-specific average treatment effect (SATE).
-
----
-
-## MCMC Settings
-
-| Parameter | Value |
-|---|---|
-| Iterations per chain | 1500 |
-| Warmup per chain | 750 |
-| Chains | 4 |
-| adapt_delta | 0.99 |
-| max_treedepth | 15 |
-| Posterior draws used | 1000 |
-| HBB draws (H) | 100 |
-| Borrowing strength (M) | 30 |
+The simulation scripts are fully self-contained and generate synthetic data internally --
+no external data files are required to reproduce the simulation results.
 
 ---
 
 ## Sensitivity Analyses
 
-| Analysis | Description |
-|---|---|
-| **Sensitivity 1** | Complete case analysis removing baseline GGT from the adjustment set entirely |
-| **Sensitivity 2** | Full MI analysis — same Stan model, posterior pooled across 50 imputed datasets |
+| Analysis              | Script                              | Description |
+|-----------------------|-------------------------------------|-------------|
+| Sensitivity 1         | `sensitivity/sensitivity_1.R`       | Complete case, GGT removed from adjustment |
+| Sensitivity 2         | `sensitivity/sensitivity_2.R`       | MI analysis, same Stan model as main |
+| Informative censoring | `simulation/sim_combined_informative.R` | Joint likelihood, psi = -0.1 |
 
 ---
 
 ## Notes
 
-- The Stan model uses a local block in `transformed data` to pre-index events and
-  censored observations for efficient likelihood evaluation
-- All chains showed zero divergent transitions across all 50 imputations, indicating
-  good posterior geometry and reliable inference
-- Cluster wall time per imputation: approximately 1–3 hours depending on node load
-- Total compute: 50 × 4 chains = 200 chain-runs, completed in parallel on Narval
+- Zero divergent transitions were observed across all 50 imputations in the PSC
+  application, indicating reliable posterior geometry
+- The Stan `transformed data` block pre-indexes events and censored observations to
+  avoid repeated conditional checks inside the model block, improving sampling efficiency
+- Simulation base seeds differ between non-informative (77777) and informative (54321)
+  scripts to ensure independent replication streams
+- Cluster wall time: ~1-3 hours per imputation (application); ~2-4 hours per simulation
+  job depending on scenario and node load
+
+---
+
+## Citation
+
+If you use this code, please cite:
+
+> [Your citation here]
 
 ---
 
