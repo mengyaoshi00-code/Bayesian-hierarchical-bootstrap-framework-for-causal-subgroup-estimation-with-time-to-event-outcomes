@@ -1,6 +1,0 @@
-# Local data, posterior draws, and generated outputs
-*.rds
-*.RData
-*.csv
-*.xlsx
-.Rhistory
