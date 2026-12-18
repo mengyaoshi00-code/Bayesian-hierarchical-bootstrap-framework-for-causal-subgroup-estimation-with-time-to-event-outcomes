@@ -1,19 +1,19 @@
 # Bayesian hierarchical bootstrap for subgroup survival contrasts
 
-This repository implements the hierarchical Weibull accelerated failure time (AFT) model and posterior g-computation for right-censored survival data. It accompanies *Bayesian hierarchical bootstrap framework for causal subgroup estimation with a time-to-event outcome*.
+## Section 3 · Simulation study
 
-The code starts with an existing data set. It estimates survival under treatment 1 minus survival under treatment 0 in each subgroup. A positive contrast means higher survival under treatment 1 at the chosen time. The repository covers the estimation step of the simulation study. It omits data generation, study data, batch replication scripts and the separate BART comparison.
+The public code compares **EMP**, **BB** and **HBB** on existing simulated data. All three estimators use the same hierarchical Weibull accelerated failure time (AFT) fit for each data set. Each estimates the subgroup survival probability under treatment 1 minus that under treatment 0 at time 2. The reference size for HBB is fixed at 15.
 
-## Choose the analysis
+For a given subgroup allocation, the example pairs each of the two covariate settings with each of the two censoring settings. Each input contains four subgroups. Repeat the comparison for decreasing, equal or front-heavy allocation by supplying the corresponding files. The repository contains no input data or data generation scripts.
 
 | Setting in the manuscript | Entry point | Fitted likelihood |
 | --- | --- | --- |
 | Conditionally independent censoring (primary analysis) | [conditionally_independent_censoring.R](conditionally_independent_censoring.R) | Event time, accounting for right censoring |
 | Conditionally dependent censoring (sensitivity analysis) | [conditionally_dependent_censoring.R](conditionally_dependent_censoring.R) | Event time and a separate Weibull censoring time model |
 
-The names describe the assumptions or conditions under which the input data were collected or simulated. In the sensitivity analysis the two fitted processes have independent priors and no shared latent effect. Fitting the censoring process leaves the marginal event-time posterior unchanged for the same input data, up to Monte Carlo error. The analysis measures performance in the presence of residual dependence. It does not correct for an unobserved common cause of both times.
+In the second setting the fitted event and censoring models have separate parameters and independent priors. The model omits the shared latent variable that induces residual dependence in the simulated data.
 
-## Fit the model
+## Input
 
 Run R from the repository root with **rstan** and a working C++ toolchain. The code was tested with R 4.4.3 and rstan 2.32.7. Each row of the input file represents one observation.
 
@@ -25,33 +25,32 @@ Run R from the repository root with **rstan** and a working C++ toolchain. The c
 | `group` | Observed subgroup label |
 | `L1`, `L2`, `L3` | Numeric baseline covariates. Supply a different set of column names with `covariates` if needed. |
 
+## Compare the three estimators
+
+Supply the four CSV files named below, or replace the names with your own paths. The example compiles the Stan model once and fits it separately to each input.
+
 ```r
 source("conditionally_independent_censoring.R")
-dat <- read.csv("your_observations.csv")
-primary <- run_conditionally_independent(dat, time = 2, M = 15)
-primary$summary
-print(primary$fit$stanfit, pars = c("gamma_g", "tau_g", "shape_T"))
-```
-
-For the second setting, supply the corresponding input file. The same compiled Stan model can be reused.
-
-```r
 source("conditionally_dependent_censoring.R")
-dat_dep <- read.csv("your_sensitivity_observations.csv")
-sensitivity <- run_conditionally_dependent(
-  dat_dep, time = 2, M = 15, model = primary$fit$stanfit@stanmodel
+model <- rstan::stan_model("weibull_aft.stan", auto_write = FALSE)
+
+comparison <- function(file, run) {
+  dat <- read.csv(file)
+  stopifnot(length(unique(dat$group)) == 4L)
+  fit <- run(dat, time = 2, M = 15, model = model)
+  fit$summary[, c("group", "size", "method", "estimate", "lower", "upper")]
+}
+
+results <- list(
+  gaussian_independent = comparison("gaussian_independent.csv", run_conditionally_independent),
+  gamma_independent   = comparison("gamma_independent.csv", run_conditionally_independent),
+  gaussian_dependent  = comparison("gaussian_dependent.csv", run_conditionally_dependent),
+  gamma_dependent     = comparison("gamma_dependent.csv", run_conditionally_dependent)
 )
-sensitivity$summary
+results
 ```
 
-The defaults use two chains of 2,000 iterations each, including 1,000 warmup iterations. Check convergence and sampler diagnostics before interpreting the results. To change the reference size or evaluation time, reuse the fitted posterior.
-
-```r
-other_M <- g_compute(primary$fit, time = 2, M = 10)
-result <- g_compute(primary$fit, time = 2, M = 15, keep_draws = TRUE)
-result$summary
-head(result$draws[[1]])
-```
+Each comparison returns 12 rows, one per subgroup and estimator, with posterior means and central 95% credible intervals on the probability scale. The defaults use two chains of 2,000 iterations each, including 1,000 warmup iterations. Check sampler diagnostics before interpreting the results.
 
 ## From the fitted model to subgroup contrasts
 
@@ -74,8 +73,4 @@ $$
 \right).
 $$
 
-Each estimator averages the paired survival differences using common weights for both treatments. The output reports the posterior mean and central 95% credible interval on the probability scale. For HBB, `outside_weight` is the expected total weight $b_g$ assigned to other subgroups. `D_g` compares the mean fitted contrast over covariates from other subgroups with the mean within the target subgroup (other minus target). After averaging over the weights, the HBB and BB means differ by $b_g D_g$. The `integrated_mean` column checks this identity. Credible intervals use the full weight draws.
-
-## Check the calculations
-
-Run `Rscript checks.R` from the repository root. These base R checks use fixed predictions to verify the Weibull transformation, target subgroup parameters, common pooled weights and integrated contrasts. They require no input files or Stan compilation.
+Both treatment predictions use the same weights. BB and HBB intervals include the variation from the bootstrap draws.
