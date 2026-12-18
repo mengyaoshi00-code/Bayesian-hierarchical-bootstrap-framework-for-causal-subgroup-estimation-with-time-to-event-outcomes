@@ -1,70 +1,90 @@
-// The AFT predictor is the log of the conditional mean time.
-// Convert to the Weibull scale used by Stan and R.
-functions {
-  real log_observation(real y, int observed, real eta, real shape) {
-    real scale = exp(eta - lgamma(1 + 1 / shape));
-    if (observed == 1)
-      return weibull_lpdf(y | shape, scale);
-    return weibull_lccdf(y | shape, scale);
-  }
-}
 data {
-  int<lower=1> N;
-  int<lower=1> K;
-  int<lower=1> P;
-  matrix[N, P] X;  // centered once over the whole sample
+  int<lower=1> N; int<lower=1> K;
   vector<lower=0>[N] time;
-  array[N] int<lower=0, upper=1> event;
-  array[N] int<lower=0, upper=1> treatment;
-  array[N] int<lower=1, upper=K> group;
-  int<lower=0, upper=1> fit_censoring;
+  array[N] int<lower=0,upper=1> delta;
+  vector[N] L1; vector[N] L2; vector[N] L3;
+  array[N] int<lower=0,upper=1> A;
+  array[N] int<lower=1,upper=K> V;
+}
+transformed data {
+  vector[N] L1c = L1 - mean(L1);
+  vector[N] L2c = L2 - mean(L2);
+  vector[N] L3c = L3 - mean(L3);
+  int n_e = sum(delta);
+  int n_c = N - n_e;
+  array[n_e] int idx_e;
+  array[n_c] int idx_c;
+  {
+    int je = 0;
+    int jc = 0;
+    for (i in 1:N) {
+      if (delta[i] == 1) {
+        je += 1;
+        idx_e[je] = i;
+      } else {
+        jc += 1;
+        idx_c[jc] = i;
+      }
+    }
+  }
 }
 parameters {
   real alpha_T;
-  vector[P] beta;
   real<lower=0.01> sigma_gamma;
   vector[K] gamma_raw;
+  real b1;
+  real b2;
+  real b3;
   real mu_tau;
   real<lower=0.01> sigma_tau;
   vector[K] tau_raw;
-  real<lower=0.8, upper=2.5> shape_T;
-
-  // Empty in the primary fit. The sensitivity analysis adds a separate
-  // censoring model, with no shared parameters or latent frailty.
-  array[fit_censoring] real alpha_C;
-  array[fit_censoring] vector[P] beta_C;
-  array[fit_censoring] vector[K] psi;
-  array[fit_censoring] real<lower=0.8, upper=2.0> shape_C;
+  real<lower=0.8,upper=2.5> shape_T;
 }
 transformed parameters {
-  vector[K] gamma_g = sigma_gamma * gamma_raw;
-  vector[K] tau_g = mu_tau + sigma_tau * tau_raw;
+  vector[K] gamma_v = sigma_gamma * gamma_raw;
+  vector[K] tau_v   = mu_tau + sigma_tau * tau_raw;
+  vector[N] eta_T0;
+  vector[N] eta_T1;
+  for (i in 1:N) {
+    eta_T0[i] = alpha_T + gamma_v[V[i]] + b1*L1c[i] + b2*L2c[i] + b3*L3c[i];
+    eta_T1[i] = eta_T0[i] + tau_v[V[i]];
+  }
 }
 model {
   alpha_T ~ normal(1.5, 1);
-  beta ~ normal(0, 0.5);
   sigma_gamma ~ exponential(5);
   gamma_raw ~ std_normal();
+
+  b1 ~ normal(0, 0.5);
+  b2 ~ normal(0, 0.5);
+  b3 ~ normal(0, 0.5);
+
   mu_tau ~ normal(0, 0.5);
   sigma_tau ~ exponential(5);
   tau_raw ~ std_normal();
+
   shape_T ~ normal(1.5, 0.3);
 
-  for (i in 1:N) {
-    real eta_T = alpha_T + gamma_g[group[i]] + X[i] * beta
-                 + treatment[i] * tau_g[group[i]];
-    target += log_observation(time[i], event[i], eta_T, shape_T);
-  }
-
-  if (fit_censoring == 1) {
-    alpha_C[1] ~ normal(2.5, 1);
-    beta_C[1] ~ normal(0, 1);
-    psi[1] ~ normal(0, 1);
-    shape_C[1] ~ normal(1.2, 0.3);
-    for (i in 1:N) {
-      real eta_C = alpha_C[1] + X[i] * beta_C[1] + treatment[i] * psi[1][group[i]];
-      // At an observed event, the censoring time is itself right-censored.
-      target += log_observation(time[i], 1 - event[i], eta_C, shape_C[1]);
+  {
+    vector[n_e] t_e = time[idx_e];
+    vector[n_e] lp_Te;
+    for (j in 1:n_e) {
+      int i = idx_e[j];
+      lp_Te[j] = A[i] == 1 ? eta_T1[i] : eta_T0[i];
     }
+    target += weibull_lpdf(t_e | shape_T, exp(lp_Te - lgamma(1 + 1/shape_T)));
+
+    vector[n_c] t_c = time[idx_c];
+    vector[n_c] lp_Tc;
+    for (j in 1:n_c) {
+      int i = idx_c[j];
+      lp_Tc[j] = A[i] == 1 ? eta_T1[i] : eta_T0[i];
+    }
+    target += weibull_lccdf(t_c | shape_T, exp(lp_Tc - lgamma(1 + 1/shape_T)));
   }
+}
+generated quantities {
+  vector[K] treatment_effects = tau_v;
+  vector[N] eta_baseline = eta_T0;
+  real kappa = shape_T;
 }
